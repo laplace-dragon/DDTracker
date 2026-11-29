@@ -210,7 +210,9 @@ def cookie():
 
 def cookie_uid():
     try:
-        for part in cookie().split(";"):
+        with open(COOKIE_FILE, encoding="utf-8") as fh:
+            parts = fh.read().split(";")
+        for part in parts:
             key, _, value = part.strip().partition("=")
             if key == "DedeUserID" and value:
                 return int(value)
@@ -220,17 +222,28 @@ def cookie_uid():
 
 
 def my_mid():
-    try:
-        with open(DATA_FILE, "r", encoding="utf-8") as fh:
-            mid = (json.load(fh).get("nav") or {}).get("mid")
-        if mid:
-            return int(mid)
-    except Exception:
-        pass
     mid = cookie_uid()
     if mid:
         return mid
     raise RuntimeError("无法确定当前登录用户 UID，请重新扫码登录。")
+
+
+def account_events(events, mid):
+    if not mid:
+        return []
+    uid = str(mid)
+    return [event for event in events if str(event.get("uid")) == uid]
+
+
+def account_snapshot(mid):
+    try:
+        with open(ACCOUNT_FILE, encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+        if mid and str(snapshot.get("uid")) == str(mid):
+            return snapshot
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {}
 
 
 def mixin_key():
@@ -290,7 +303,7 @@ def cmd_snapshot():
     return 0
 
 
-def resolve_rooms(uids, ck):
+def resolve_rooms(uids, ck, failed=None):
     """批量查询 uid 对应的直播间与开播状态。"""
     out = {}
     pending = [uids[i:i + 50] for i in range(0, len(uids), 50)]
@@ -307,6 +320,8 @@ def resolve_rooms(uids, ck):
                       % (len(chunk), exc))
                 time.sleep(0.3)
             else:
+                if failed is not None:
+                    failed.update(chunk)
                 print("  [房间状态查询失败] UID %s：%s" % (chunk[0], exc))
             continue
         if j.get("code") not in (None, 0):
@@ -317,6 +332,8 @@ def resolve_rooms(uids, ck):
                       % (j.get("code"), len(chunk)))
                 time.sleep(0.3)
             else:
+                if failed is not None:
+                    failed.update(chunk)
                 print("  [房间状态查询返回 %s] UID %s"
                       % (j.get("code"), chunk[0]))
             continue
@@ -330,8 +347,11 @@ def resolve_rooms(uids, ck):
 
 
 def cmd_discover():
-    ck = cookie()
-    mid = my_mid()
+    discover_rooms(cookie(), my_mid())
+    return 0
+
+
+def discover_rooms(ck, mid):
     existing_rooms = []
     try:
         with open(ROOMS_FILE, "r", encoding="utf-8") as fh:
@@ -346,6 +366,8 @@ def cmd_discover():
     for pn in range(1, 12):
         j = get("https://api.bilibili.com/x/relation/followings?vmid=%d&pn=%d&ps=50&order=desc" % (mid, pn),
                 ck, "https://space.bilibili.com/")
+        if j.get("code") != 0:
+            raise RuntimeError("关注列表查询失败：%s" % (j.get("message") or j.get("code")))
         lst = (j.get("data") or {}).get("list") or []
         if not lst:
             break
@@ -354,7 +376,10 @@ def cmd_discover():
             break
         time.sleep(0.3)
     print("关注列表：%d 人" % len(uids))
-    status = resolve_rooms(uids, ck)
+    failed = set()
+    status = resolve_rooms(uids, ck, failed)
+    if failed and not status:
+        raise RuntimeError("直播间状态查询失败，请稍后重试")
     print("其中开通直播间的：%d" % len(status))
     live = [v for v in status.values() if v.get("live_status") == 1]
     print("当前正在直播：%d" % len(live))
@@ -390,7 +415,7 @@ def cmd_discover():
         print("  %s  room=%-11s online=%-8s %s" % ("LIVE" if r["live_status"] == 1 else "    ",
                                                    r["roomid"], r["online"], (r["uname"] or "")[:16]))
     print("已写入 %s（可用 add 命令补充）" % ROOMS_FILE)
-    return 0
+    return rooms
 
 
 def cmd_add(rid):
@@ -527,6 +552,8 @@ def normalize(msg, rid):
                       free=1 if data.get("coin_type") == "silver" else 0,
                       ts=int((data.get("timestamp") or 0) * 1000) or ev["ts"])
             apply_medal_fields(ev, data.get("medal_info"))
+            if data.get("tid") not in (None, "", 0, "0"):
+                ev["transaction_id"] = str(data["tid"])
         elif cmd == "GUARD_BUY":
             ev.update(uid=data.get("uid"), uname=data.get("username"),
                       guard=GUARD.get(data.get("guard_level"), data.get("guard_level")),
@@ -546,6 +573,8 @@ def normalize(msg, rid):
             # 日文副本与主事件是同一笔，统一成同一个 cmd，避免重复计数
             ev["cmd"] = "SUPER_CHAT_MESSAGE"
             ev["jpn"] = 1 if cmd.endswith("_JPN") else 0
+            if data.get("id") not in (None, "", 0, "0"):
+                ev["transaction_id"] = str(data["id"])
             ui = data.get("user_info") or {}
             ev.update(uid=data.get("uid"), uname=ui.get("uname"), text=data.get("message"),
                       price=data.get("price"))
@@ -661,29 +690,31 @@ _PERSONAL_DEDUPE_MS = 10000
 
 
 def _collapse_sc(events, window_ms=120000):
-    """醒目留言可能是同一笔的重复推送：同房间+金额+文本、120 秒内只留一条。
-    主消息优先于日文副本；同为非日文时保留较晚的时间（与消费账单一致）。"""
-    rest, kept = [], {}
-    for e in sorted(events, key=lambda x: x.get("ts") or 0):
-        if e.get("cmd") != "SUPER_CHAT_MESSAGE":
-            rest.append(e)
+    """旧记录缺少交易号时，只把日文副本和主消息一对一配对。"""
+    primaries = defaultdict(list)
+    copies = []
+    out = []
+    for e in events:
+        if e.get("cmd") != "SUPER_CHAT_MESSAGE" or e.get("src", "live") != "live":
+            out.append(e)
             continue
-        text = "".join((e.get("text") or "").split())
-        key = (e.get("room"), e.get("uid"), round(float(e.get("price") or 0), 2), text)
-        bucket = kept.setdefault(key, [])
-        if bucket and (e.get("ts") or 0) - (bucket[-1].get("ts") or 0) <= window_ms:
-            prev = bucket[-1]
-            if prev.get("jpn") and not e.get("jpn"):
-                bucket[-1] = e
-            elif not prev.get("jpn") and e.get("jpn"):
-                pass
-            else:
-                bucket[-1] = e
+        key = (e.get("uid"), e.get("room"), e.get("price"),
+               "".join((e.get("text") or "").split()))
+        if e.get("jpn"):
+            copies.append((key, e))
         else:
-            bucket.append(e)
-    out = rest + [x for b in kept.values() for x in b]
-    out.sort(key=lambda e: e.get("ts") or 0)
-    return out
+            primaries[key].append(e)
+            out.append(e)
+    for key, e in copies:
+        candidates = primaries[key]
+        matches = [(abs((p.get("ts") or 0) - (e.get("ts") or 0)), i) for i, p in enumerate(candidates)
+                   if not (e.get("transaction_id") and p.get("transaction_id"))
+                   and abs((p.get("ts") or 0) - (e.get("ts") or 0)) <= window_ms]
+        if matches:
+            candidates.pop(min(matches)[1])
+        else:
+            out.append(e)
+    return sorted(out, key=lambda e: e.get("ts") or 0)
 
 
 def _collapse_personal(events):
@@ -715,8 +746,21 @@ def _collapse_personal(events):
 def _collapse_exact(events):
     """折叠时间戳和语义完全相同的跨来源/同来源重复记录。"""
     groups = defaultdict(list)
+    paid = []
+    transactions = {}
     for event in events:
         cmd = str(event.get("cmd") or "")
+        if cmd in ("SEND_GIFT", "SUPER_CHAT_MESSAGE"):
+            manual = event.get("src") == "manual"
+            ident = event.get("manual_id") if manual else event.get("transaction_id")
+            if ident:
+                key = (event.get("uid"), event.get("room"), cmd, manual, str(ident))
+                prior = transactions.get(key)
+                if prior is None or (prior.get("jpn") and not event.get("jpn")):
+                    transactions[key] = event
+            else:
+                paid.append(event)
+            continue
         if _is_entry_event(event):
             cmd = "ENTRY_EFFECT"
             body = "进入直播间"
@@ -736,7 +780,7 @@ def _collapse_exact(events):
         )
         groups[key].append(event)
     priority = {"manual": 0, "live": 1, "backfill": 2, "danmakus": 3}
-    out = []
+    out = paid + list(transactions.values())
     for items in groups.values():
         items.sort(key=lambda e: priority.get(e.get("src") or "live", 9))
         out.append(items[0])
@@ -964,10 +1008,14 @@ def _merge_source_batch(canonical, incoming):
         for index, existing in canonical.get(identity, []):
             if (identity, index) in used:
                 continue
+            if (event.get("transaction_id") and existing.get("transaction_id")
+                    and event["transaction_id"] != existing["transaction_id"]):
+                continue
             diff = abs(int(existing.get("ts") or 0) - stamp)
             if diff <= _observation_tolerance(existing, event):
                 if best_diff is None or diff < best_diff:
                     best_index, best_diff = index, diff
+                    best_existing = existing
         best_identity = identity
         if best_index is None and event.get("src") != "manual":
             for existing_identity, index, existing in conflict_index.get(
@@ -989,6 +1037,8 @@ def _merge_source_batch(canonical, incoming):
             used.add((best_identity, best_index))
             if best_existing is not None:
                 corrected = _with_confirmed_guard_price(best_existing, event)
+                if event.get("transaction_id") and not corrected.get("transaction_id"):
+                    corrected = dict(corrected, transaction_id=event["transaction_id"])
                 if corrected is not best_existing:
                     for position, (index, _) in enumerate(canonical[best_identity]):
                         if index == best_index:
@@ -1195,7 +1245,7 @@ def append_manual_event(payload, confirm_duplicate=False):
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as fh:
             nav = (json.load(fh).get("nav") or {})
-        uname = nav.get("uname") or ""
+        uname = (nav.get("uname") or "") if str(nav.get("mid")) == str(mid) else ""
     except Exception:
         uname = ""
 
@@ -1373,15 +1423,34 @@ async def watch(rid, ck, mid, out, stop):
 
 async def watch_dynamic(rooms, ck, mid, out, stop, interval, cap):
     """定期刷新开播状态，只连接正在直播的房间。"""
+    while not rooms and not stop["done"]:
+        _health["phase"] = "discovering"
+        try:
+            found = await asyncio.to_thread(discover_rooms, ck, mid)
+            rooms = [room for room in found if room.get("uid")]
+            if rooms:
+                break
+            _health["phase"] = "empty"
+            print("关注列表中暂无可采集的直播间，稍后重试。")
+        except (OSError, ValueError, RuntimeError) as exc:
+            _health["phase"] = "retry"
+            print("发现直播间失败，稍后重试：%s" % exc)
+        _health["cycles"] += 1
+        await asyncio.sleep(max(60, interval))
+    _health["phase"] = "collecting"
     uids = [r["uid"] for r in rooms if r.get("uid")]
     tasks = {}
+    last_status = {}
     while not stop["done"]:
         status = {}
         try:
             status = await asyncio.to_thread(resolve_rooms, uids, ck)
         except Exception as exc:
             print("刷新开播状态失败：%s" % exc)
-        live = sorted([v for v in status.values() if v.get("live_status") == 1],
+        for uid, room in status.items():
+            if room.get("live_status") is not None:
+                last_status[uid] = room
+        live = sorted([v for v in last_status.values() if v.get("live_status") == 1],
                       key=lambda x: -(x.get("online") or 0))
         if cap > 0:
             live = live[:cap]
@@ -1454,7 +1523,7 @@ async def heartbeat(stop):
             os._exit(3)
         try:
             with open(ALIVE_FILE, "w", encoding="utf-8") as fh:
-                fh.write("%d %d\n" % (pid, int(time.time())))
+                fh.write("%d %d %s\n" % (pid, int(time.time()), _health.get("phase", "collecting")))
         except OSError:
             pass
         await asyncio.sleep(30)
@@ -1490,11 +1559,10 @@ def cmd_collect():
         _limit["keep"] = int(argv[argv.index("--keep") + 1])
     ck = cookie()
     mid = my_mid()
-    if not os.path.isfile(ROOMS_FILE):
-        print("没有 rooms.json，请先运行 discover 或 add。")
-        return 2
-    with open(ROOMS_FILE, "r", encoding="utf-8") as fh:
-        all_rooms = json.load(fh).get("rooms", [])
+    all_rooms = []
+    if os.path.isfile(ROOMS_FILE):
+        with open(ROOMS_FILE, encoding="utf-8") as fh:
+            all_rooms = json.load(fh).get("rooms", [])
     if _limit["rooms"]:
         selected = set(_limit["rooms"])
         rooms = [r for r in all_rooms if int(r.get("roomid") or 0) in selected]
@@ -1503,7 +1571,7 @@ def cmd_collect():
     else:
         print("没有指定采集模式：请使用 --follow 或 --rooms。")
         return 2
-    if not rooms:
+    if not rooms and _limit["rooms"]:
         print("没有找到可采集的直播间。")
         return 2
     if _limit["rooms"]:
@@ -1773,10 +1841,7 @@ def _legacy_report():
 def cmd_report():
     """生成互动画像报告（版式参照 danmakus 的分析页）。"""
     mid = my_mid()
-    acct = {}
-    if os.path.isfile(ACCOUNT_FILE):
-        with open(ACCOUNT_FILE, "r", encoding="utf-8") as fh:
-            acct = json.load(fh)
+    acct = account_snapshot(mid)
     avatar_path = os.path.join(HERE, "account_avatar_%s_96.png" % mid)
     if os.path.isfile(avatar_path):
         try:
@@ -1787,7 +1852,7 @@ def cmd_report():
                     base64.b64encode(fh.read()).decode("ascii"))
         except Exception:
             pass
-    uniq = dedupe_events(load_events())
+    uniq = dedupe_events(account_events(load_events(), mid))
     for e in uniq:
         e["_yuan"] = yuan_of(e)
     names = {}

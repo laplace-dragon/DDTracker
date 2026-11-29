@@ -109,13 +109,18 @@ def pid_alive(pid):
     return False
 
 
-def read_heartbeat():
+def read_heartbeat(with_phase=False):
     try:
         with open(ALIVE_FILE, "r", encoding="utf-8") as fh:
-            pid = int(fh.read().split()[0])
+            parts = fh.read().split()
+            pid = int(parts[0])
         age = time.time() - os.path.getmtime(ALIVE_FILE)
+        if with_phase:
+            return pid, age, parts[2] if len(parts) > 2 else "collecting"
         return pid, age
     except Exception:
+        if with_phase:
+            return None, float("inf"), ""
         return None, float("inf")
 
 
@@ -2136,7 +2141,7 @@ def run_gui():
         log_box.configure(state="disabled")
 
     def refresh():
-        pid, age = read_heartbeat()
+        pid, age, phase = read_heartbeat(with_phase=True)
         disabled = os.path.isfile(DISABLED_FILE)
         if disabled:
             status_value.configure(text="已停止（手动暂停）", fg=AMBER)
@@ -2144,7 +2149,12 @@ def run_gui():
             collection_button.configure(text="▶  启动采集")
             set_button_tone(collection_button, primary=True, accent=CYAN)
         elif pid and age < 120:
-            status_value.configure(text="数据流在线 · PID %d" % pid, fg=GREEN)
+            status_text = {
+                "discovering": "正在发现关注的直播间",
+                "empty": "暂无可采集的房间，等待重试",
+                "retry": "房间查询失败，等待重试",
+            }.get(phase, "数据流在线 · PID %d" % pid)
+            status_value.configure(text=status_text, fg=GREEN if phase == "collecting" else AMBER)
             status_dot.itemconfigure(dot_id, fill=GREEN, outline="#14533d")
             collection_button.configure(text="■  停止采集")
             set_button_tone(collection_button, primary=True, accent=RED)

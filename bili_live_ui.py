@@ -446,7 +446,7 @@ def events_payload(kind="all", limit=100, offset=0):
     """按分类返回明细；kind 可选 all/danmu/gift/sc/guard/enter/manual。"""
     rooms = load_rooms()
     names = known_room_names(rooms)
-    events = L.dedupe_events(events_cached())
+    events = L.dedupe_events(L.account_events(events_cached(), L.cookie_uid()))
     rules = {
         "danmu": lambda e: e["cmd"] == "DANMU_MSG",
         "gift": lambda e: e["cmd"] == "SEND_GIFT",
@@ -479,15 +479,10 @@ def events_payload(kind="all", limit=100, offset=0):
 def build_state():
     rooms = load_rooms()
     names = known_room_names(rooms)
-    mid = None
-    try:
-        mid = L.my_mid()
-    except Exception:
-        pass
-    events = events_cached()
+    mid = L.cookie_uid()
+    events = L.account_events(events_cached(), mid)
     src = L.src_compare(events)
-    uniq = L.dedupe_events(events)
-    mine = [e for e in uniq if mid and e.get("uid") == mid]
+    mine = L.dedupe_events(events)
     kinds = {
         "danmu": sum(1 for e in mine if e["cmd"] == "DANMU_MSG"),
         "gift": sum(1 for e in mine if e["cmd"] == "SEND_GIFT"),
@@ -503,7 +498,7 @@ def build_state():
     now = time.time()
     hourly = [0] * 24
     daily = {}
-    for e in uniq:
+    for e in mine:
         ts = (e.get("ts") or 0) / 1000.0
         if not ts or now - ts > 30 * 86400:
             continue
@@ -516,13 +511,7 @@ def build_state():
         if e["cmd"].startswith("MESSAGEBOX"):
             continue
         by_room[e.get("room")] = by_room.get(e.get("room"), 0) + 1
-    assets = {}
-    if os.path.isfile(L.ACCOUNT_FILE):
-        try:
-            with open(L.ACCOUNT_FILE, "r", encoding="utf-8") as fh:
-                assets = json.load(fh)
-        except Exception:
-            assets = {}
+    assets = L.account_snapshot(mid)
     recent = [event_item(e, names) for e in sorted(mine, key=lambda x: -(x.get("ts") or 0))[:200]]
     pid = read_pid()
     collector_running = bool(pid and pid_alive(pid))
@@ -541,6 +530,7 @@ def build_state():
         str(r.get("uname") or ""),
     ))
     return {
+        "uid": mid,
         "collector": {
             "running": collector_running,
             "pid": pid,
@@ -551,7 +541,7 @@ def build_state():
             "wealth": w.get("level", "-"), "wealth_total": w.get("level_total_score", "-"),
             "intimacy": assets.get("user_intimacy", "-"),
         },
-        "counts": dict(kinds, total=len(mine), all_events=len(uniq)),
+        "counts": dict(kinds, total=len(mine), all_events=len(mine)),
         "spend": L.spend_summary(mine),
         "collection": {
             "mode": selection.get("collection_mode", "auto"),
@@ -723,14 +713,17 @@ box-shadow:0 8px 22px rgba(0,0,0,.4)}
 <script>
 const $=s=>document.querySelector(s);
 const API_TOKEN=new URLSearchParams(location.search).get('token')||'';
-let recentKind='all', lastCount=-1, recentPage=1, recentPages=1;
+let recentKind='all', lastCount=-1, lastUid=null, recentPage=1, recentPages=1;
 const RECENT_PAGE_SIZE=100;
+let recentRequest=0;
 let latestRooms=[], roomSearchText='', roomPage=1, roomPages=1, roomMode='auto';
 const ROOM_PAGE_SIZE=100;
 async function loadRecent(){
+  const request=++recentRequest;
   const offset=(recentPage-1)*RECENT_PAGE_SIZE;
   const d=await api('/api/events?kind='+encodeURIComponent(recentKind)+
     '&limit='+RECENT_PAGE_SIZE+'&offset='+offset);
+  if(request!==recentRequest)return;
   recentPage=d.page; recentPages=d.pages;
   const label={danmu:'弹幕',gift:'礼物',sc:'醒目留言',guard:'上舰',enter:'进入',manual:'手动补录'}[recentKind]||'全部';
   $('#recentCount').textContent=`${label} · 共 ${d.total} 条 · 每页 ${d.limit} 条`;
@@ -816,6 +809,7 @@ async function refresh(){
   $('#src').innerHTML=`实时流弹幕 <b>${s.src.live}</b> ｜ 回补弹幕 <b>${s.src.backfill}</b> ｜ `+
     `两路重叠 <b>${s.src.both}</b> ｜ 仅回补有（实时流可能漏记） <b style="color:var(--warn)">${s.src.backfill_only}</b> ｜ `+
     `仅实时流有 <b>${s.src.live_only}</b>`;
+  if (lastUid !== s.uid) { lastUid=s.uid; recentPage=1; lastCount=-1; }
   if (s.counts.all_events !== lastCount) { lastCount = s.counts.all_events; loadRecent(); }
   roomMode=s.collection?.mode||'auto';
   latestRooms=s.rooms;
