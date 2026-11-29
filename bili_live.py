@@ -690,30 +690,44 @@ _PERSONAL_DEDUPE_MS = 10000
 
 
 def _collapse_sc(events, window_ms=120000):
-    """旧记录缺少交易号时，只把日文副本和主消息一对一配对。"""
-    primaries = defaultdict(list)
-    copies = []
+    """缺少交易号时沿用 v1.2.0 的同文同价合并窗口。"""
+    groups = defaultdict(list)
     out = []
     for e in events:
-        if e.get("cmd") != "SUPER_CHAT_MESSAGE" or e.get("src", "live") != "live":
+        if e.get("cmd") != "SUPER_CHAT_MESSAGE" or e.get("src") == "manual":
             out.append(e)
             continue
-        key = (e.get("uid"), e.get("room"), e.get("price"),
-               "".join((e.get("text") or "").split()))
-        if e.get("jpn"):
-            copies.append((key, e))
-        else:
-            primaries[key].append(e)
-            out.append(e)
-    for key, e in copies:
-        candidates = primaries[key]
-        matches = [(abs((p.get("ts") or 0) - (e.get("ts") or 0)), i) for i, p in enumerate(candidates)
-                   if not (e.get("transaction_id") and p.get("transaction_id"))
-                   and abs((p.get("ts") or 0) - (e.get("ts") or 0)) <= window_ms]
-        if matches:
-            candidates.pop(min(matches)[1])
-        else:
-            out.append(e)
+        text = "".join((e.get("text") or "").split())
+        key = (e.get("room"), e.get("uid"), round(yuan_of(e), 2), text)
+        groups[key].append(e)
+
+    for group in groups.values():
+        identified = [e for e in group if e.get("transaction_id")]
+        retained = identified.copy()
+        legacy = []
+        for e in sorted(group, key=lambda event: event.get("ts") or 0):
+            if e.get("transaction_id"):
+                continue
+            ts = e.get("ts") or 0
+            matches = [i for i, known in enumerate(identified)
+                       if abs(ts - (known.get("ts") or 0)) <= window_ms]
+            if len(matches) == 1:
+                index = matches[0]
+                known = retained[index]
+                if known.get("jpn") and not e.get("jpn"):
+                    retained[index] = dict(e, transaction_id=known["transaction_id"])
+                continue
+            if matches:
+                # 多笔已知交易同时符合条件，无法确定无编号记录属于哪一笔。
+                out.append(e)
+                continue
+            if not legacy or ts - (legacy[-1].get("ts") or 0) > window_ms:
+                legacy.append(e)
+            elif not e.get("jpn") or legacy[-1].get("jpn"):
+                # 优先主消息。同类型的副本沿用旧版行为，保留较晚记录。
+                legacy[-1] = e
+        out.extend(retained)
+        out.extend(legacy)
     return sorted(out, key=lambda e: e.get("ts") or 0)
 
 

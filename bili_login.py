@@ -11,6 +11,7 @@
 
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -39,6 +40,20 @@ UA = (
 )
 GENERATE = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
 POLL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=%s"
+NAV = "https://api.bilibili.com/x/web-interface/nav"
+
+
+def cookie_fields(cookie):
+    fields = {}
+    for part in cookie.split(";"):
+        key, separator, value = part.partition("=")
+        if separator:
+            fields[key.strip()] = value.strip()
+    return fields
+
+
+def valid_uid(value):
+    return re.fullmatch(r"[1-9][0-9]*", str(value)) is not None
 
 
 def request(url):
@@ -108,7 +123,8 @@ def extract_cookie(poll_data, set_cookie):
     payload = poll_data.get("data") or {}
     qs = parse_qs(urlparse(payload.get("url") or "").query)
     pairs = {}
-    for key in ("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5"):
+    login_keys = ("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5")
+    for key in login_keys:
         if qs.get(key):
             pairs[key] = qs[key][0]
     for raw in set_cookie:
@@ -116,9 +132,46 @@ def extract_cookie(poll_data, set_cookie):
         if "=" in head:
             k, v = head.split("=", 1)
             k = k.strip()
-            if k in ("buvid3", "b_nut", "buvid4", "SESSDATA") and k not in pairs:
+            if k not in login_keys + ("buvid3", "b_nut", "buvid4"):
+                continue
+            if not pairs.get(k) or (k == "DedeUserID" and not valid_uid(pairs[k])):
                 pairs[k] = v.strip()
     return "; ".join("%s=%s" % (k, v) for k, v in pairs.items())
+
+
+def fetch_login_nav(cookie):
+    req = urllib.request.Request(NAV, headers={
+        "User-Agent": UA,
+        "Referer": "https://www.bilibili.com/",
+        "Accept": "application/json",
+    })
+    # 凭证只发送给固定的账号接口，重定向时不转发。
+    req.add_unredirected_header("Cookie", cookie)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as response:
+            result = json.load(response)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("暂时无法查询 B 站账号信息，请检查网络后重新扫码。") from exc
+    nav = result.get("data") if isinstance(result, dict) else None
+    if (not isinstance(nav, dict) or result.get("code") != 0
+            or not nav.get("isLogin") or not valid_uid(nav.get("mid"))):
+        raise RuntimeError("B 站未确认当前账号的 UID，请重新扫码。")
+    return nav
+
+
+def prepare_qr_login(poll_data, set_cookie):
+    """取得可用于采集的登录凭证，以及回查时取得的账号资料。"""
+    cookie = extract_cookie(poll_data, set_cookie)
+    fields = cookie_fields(cookie)
+    if not fields.get("SESSDATA"):
+        raise RuntimeError("扫码已确认，但未取得会话凭证，请重新扫码。")
+    if valid_uid(fields.get("DedeUserID")):
+        return cookie, None
+
+    # 旧格式可能只带 SESSDATA。避免把缺失或无效的 UID 当作账号身份。
+    nav = fetch_login_nav("SESSDATA=" + fields["SESSDATA"])
+    fields["DedeUserID"] = str(nav["mid"])
+    return "; ".join("%s=%s" % (key, value) for key, value in fields.items()), nav
 
 
 def cmd_poll(timeout=180):
@@ -134,11 +187,15 @@ def cmd_poll(timeout=180):
         payload = data.get("data") or {}
         code = payload.get("code")
         if code == 0:
-            cookie = extract_cookie(data, set_cookie)
-            if "SESSDATA=" not in cookie:
-                print("登录成功但未取到 SESSDATA，请重试。")
+            try:
+                cookie, _ = prepare_qr_login(data, set_cookie)
+                local_security.write_private_text(COOKIE_FILE, cookie)
+            except RuntimeError as exc:
+                print(str(exc))
                 return 1
-            local_security.write_private_text(COOKIE_FILE, cookie)
+            except OSError:
+                print("无法保存本机登录凭证，请检查程序目录的写入权限。")
+                return 1
             for path in (KEY_FILE, QR_PNG):
                 try:
                     os.remove(path)

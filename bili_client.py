@@ -164,11 +164,14 @@ def load_settings():
 
 
 def logged_in():
+    from bili_login import cookie_fields, valid_uid
+
     try:
-        with open(os.path.join(APP_DIR, "cookie.txt"), "r", encoding="utf-8") as fh:
-            return "SESSDATA=" in fh.read()
-    except Exception:
+        with open(os.path.join(APP_DIR, "cookie.txt"), "r", encoding="utf-8-sig") as fh:
+            fields = cookie_fields(fh.read())
+    except (OSError, UnicodeError):
         return False
+    return bool(fields.get("SESSDATA")) and valid_uid(fields.get("DedeUserID"))
 
 
 def cookie_value(name):
@@ -220,18 +223,18 @@ def load_account_identity():
     return {"uname": "", "uid": cookie_uid, "face": ""}
 
 
-def fetch_account_identity():
+def fetch_account_identity(nav=None):
     """扫码后从 B 站 nav 接口刷新昵称和 UID。"""
     try:
-        import bili_live as live
-        with open(os.path.join(APP_DIR, "cookie.txt"), "r", encoding="utf-8") as fh:
-            ck = fh.read().strip()
-        payload = live.get("https://api.bilibili.com/x/web-interface/nav", ck,
-                           "https://www.bilibili.com/")
-        nav = payload.get("data") or {}
-        if payload.get("code") == 0 and nav.get("isLogin") and nav.get("uname"):
+        from bili_login import cookie_fields, fetch_login_nav
+
+        with open(os.path.join(APP_DIR, "cookie.txt"), "r", encoding="utf-8-sig") as fh:
+            cookie = fh.read().strip()
+        if nav is None:
+            nav = fetch_login_nav(cookie)
+        if str(nav.get("mid")) == cookie_fields(cookie).get("DedeUserID") and nav.get("uname"):
             identity = {"uname": str(nav["uname"]),
-                        "uid": str(nav.get("mid") or ""),
+                        "uid": str(nav["mid"]),
                         "face": str(nav.get("face") or "")}
             save_account_identity(identity["uname"], identity["uid"], identity["face"])
             data_file = os.path.join(APP_DIR, "data.json")
@@ -444,6 +447,8 @@ def console_ready():
 
 
 def start_collection(settings):
+    if not logged_in():
+        return "请先扫码登录，再启动采集。"
     if (settings.get("collection_mode", "auto") == "manual"
             and not settings.get("manual_rooms")):
         return "手动采集模式尚未选择直播间。"
@@ -1614,8 +1619,11 @@ def run_gui():
         img_holder = {"img": None}
 
         def set_status(text, color=DIM):
-            root.after(0, lambda: (status_var.set(text),
-                                   status_label.configure(fg=color)))
+            def update_status():
+                if dlg.winfo_exists():
+                    status_var.set(text)
+                    status_label.configure(fg=color)
+            root.after(0, update_status)
 
         def stop_poll():
             state["cancel"].set()
@@ -1632,8 +1640,7 @@ def run_gui():
             except Exception as exc:
                 set_status("二维码显示失败：%s" % exc, RED)
 
-        def poll():
-            ev = state["cancel"]
+        def poll(ev):
             try:
                 with open(bili_login.KEY_FILE, "r", encoding="utf-8") as fh:
                     key = fh.read().strip()
@@ -1647,30 +1654,39 @@ def run_gui():
                 except Exception as exc:
                     set_status("网络错误：%s" % exc, RED)
                     return
+                if ev.is_set():
+                    return
                 payload = data.get("data") or {}
                 code = payload.get("code")
                 if code == 0:
-                    cookie = bili_login.extract_cookie(data, set_cookie)
-                    if "SESSDATA=" in cookie:
-                        import local_security
+                    set_status("扫码已确认，正在核对账号…", AMBER)
+                    try:
+                        cookie, nav = bili_login.prepare_qr_login(data, set_cookie)
+                        if ev.is_set():
+                            return
                         local_security.write_private_text(
                             bili_login.COOKIE_FILE, cookie)
-                        for path in (bili_login.KEY_FILE, bili_login.QR_PNG):
-                            try:
-                                os.remove(path)
-                            except OSError:
-                                pass
-                        set_status("登录成功，凭证已保存", GREEN)
-                        identity_data = fetch_account_identity()
-                        root.after(0, lambda: login_value.configure(
-                            text="登录状态：已登录", fg=GREEN, bg="#0b211c"))
-                        root.after(0, lambda: set_auth_button_state(True))
-                        root.after(0, lambda d=identity_data:
-                                   refresh_identity_display(d))
-                        root.after(0, lambda: log("B 站扫码登录成功，cookie.txt 已更新。"))
-                        ev.set()
+                    except RuntimeError as exc:
+                        if not ev.is_set():
+                            set_status(str(exc), RED)
                         return
-                    set_status("登录成功但未取到 SESSDATA", RED)
+                    except OSError:
+                        set_status("无法保存本机登录凭证，请检查程序目录的写入权限。", RED)
+                        return
+                    for path in (bili_login.KEY_FILE, bili_login.QR_PNG):
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+                    set_status("登录成功，凭证已保存", GREEN)
+                    identity_data = fetch_account_identity(nav)
+                    root.after(0, lambda: login_value.configure(
+                        text="登录状态：已登录", fg=GREEN, bg="#0b211c"))
+                    root.after(0, lambda: set_auth_button_state(True))
+                    root.after(0, lambda d=identity_data:
+                               refresh_identity_display(d))
+                    root.after(0, lambda: log("B 站扫码登录成功，cookie.txt 已更新。"))
+                    ev.set()
                     return
                 if code == 86038:
                     set_status("二维码已过期，请重新生成", RED)
@@ -1686,7 +1702,8 @@ def run_gui():
 
         def generate():
             state["cancel"].set()
-            state["cancel"] = threading.Event()
+            ev = threading.Event()
+            state["cancel"] = ev
             img_holder["img"] = None
             qr_label.configure(image="")
             set_status("正在生成二维码…", AMBER)
@@ -1696,9 +1713,11 @@ def run_gui():
                     if bili_login.cmd_qr() != 0:
                         set_status("二维码生成失败", RED)
                         return
+                    if ev.is_set():
+                        return
                     root.after(0, show_qr)
                     set_status("等待扫码…", AMBER)
-                    poll()
+                    poll(ev)
                 except Exception as exc:
                     set_status("二维码生成失败：%s" % exc, RED)
 
