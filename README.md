@@ -3,10 +3,7 @@
 > **把散落在直播间的每一次互动，连成一条属于你的轨迹。**
 
 DD轨迹是一款面向 B 站个人用户的本地直播互动与消费分析工具。它记录本人弹幕、礼物、
-醒目留言、上舰和进入直播间事件，并使用 danmakus 提供的公开历史数据补充本地缺失记录，
-生成月、年、生涯三类可视化报告。
-
-danmakus 官网：[https://danmakus.com/](https://danmakus.com/)
+醒目留言、上舰和进入直播间事件，生成月、年、生涯三类可视化报告。
 
 [下载最新版 DD轨迹（Windows 免安装版）](https://github.com/laplace-dragon/DDTracker/releases/latest)
 
@@ -467,10 +464,8 @@ python bili_live.py sync-danmakus
 
 ## 14. 致谢与声明
 
-特别感谢 [danmakus](https://danmakus.com/) 提供公开历史数据接口，使本项目能够补充本地
-采集之外的缺失记录，并进行历史数据交叉核对。
+特别感谢 [danmakus](https://danmakus.com/) 提供的灵感。
 
-本项目仅将 danmakus 的公开历史数据作为数据来源。去重、匹配、增量同步、报告统计和
-可视化逻辑均由 DD轨迹独立实现。
+本项目去重、匹配、增量同步、报告统计和可视化逻辑均由 DD轨迹独立实现。
 
 DD轨迹是独立的本地工具，不是 B 站官方产品，也不代表 danmakus 官方。
