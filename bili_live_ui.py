@@ -18,11 +18,14 @@ import webbrowser
 import ctypes
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 _HAD_STDOUT = sys.stdout is not None
 
 import bili_live as L
+import collector_runtime as runtime
+from log_tail import tail
+from runtime_log import rotate_log
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -42,28 +45,17 @@ UI_MUTEX = "Local\\BiliLiveWatch.Console.v1"
 _ui_mutex_handle = None
 _api_token = ""
 TZ = timezone(timedelta(hours=8))
-PYTHONW = (sys.executable if getattr(sys, "frozen", False)
-           else os.path.join(os.path.dirname(sys.executable), "pythonw.exe"))
-if not os.path.exists(PYTHONW):
-    PYTHONW = sys.executable
-
-_cache = {"offset": 0, "events": []}
-_lock = threading.Lock()
+_event_cache = {"revision": 0}
+_event_lock = threading.Lock()
+_room_files = {}
+_room_cache = {"names": {}, "revision": 0}
+_room_lock = threading.Lock()
 _settings_lock = threading.Lock()
-MAX_EVENTS = 50000
 CREATE_NO_WINDOW = 0x08000000
 _alive = {"pid": None, "at": 0.0, "ok": False}
 _scan = {"at": 0.0, "pid": None}
 
 import local_security
-
-if not _HAD_STDOUT:
-    try:
-        sys.stdout = open(CONSOLE_LOG, "a", encoding="utf-8", buffering=1)
-        sys.stderr = sys.stdout
-    except OSError:
-        pass
-
 
 def acquire_console_lock():
     """控制台只启动一份；重复启动时复用已经监听的本机页面。"""
@@ -116,8 +108,8 @@ def read_api_token():
         return ""
 
 
-def local_url():
-    return "http://127.0.0.1:%d/?token=%s" % (PORT, _api_token)
+def local_url(token=None):
+    return public_url() + "#token=" + quote(_api_token if token is None else token, safe="")
 
 
 def public_url():
@@ -136,23 +128,34 @@ def run_quiet(args, timeout=15):
                           creationflags=CREATE_NO_WINDOW)
 
 
-def events_cached():
-    """合并【实时采集 + 历史导入】两份数据；文件变动时才重新解析。"""
-    paths = [
-        L.HISTORY_FILE, L.DANMAKUS_V3_FILE,
-        L.DANMAKUS_V3_PRICE_FIX_FILE, L.EVENTS_FILE]
-    key = []
-    for p in paths:
-        try:
-            key.append(os.path.getmtime(p))
-        except OSError:
-            key.append(0.0)
-    key = tuple(key)
-    with _lock:
-        if key != _cache.get("key"):
-            _cache["events"] = L.load_events()
-            _cache["key"] = key
-        return list(_cache["events"])
+def file_signature(path):
+    try:
+        stat = os.stat(path)
+        return path, stat.st_mtime_ns, stat.st_size
+    except OSError:
+        return path, None, None
+
+
+def events_cached(mid, *, chart_time=None):
+    """同一批文件只解析一次，每个 UID 复用去重、统计和明细排序。"""
+    with _event_lock:
+        paths = L.event_files()
+        key = tuple(map(file_signature, paths))
+        if key != _event_cache.get("key"):
+            events = L.load_events(paths)
+            _event_cache.update(key=key, events=events, accounts={},
+                                revision=_event_cache["revision"] + 1)
+        accounts = _event_cache["accounts"]
+        if mid not in accounts:
+            accounts[mid] = account_summary(_event_cache["events"], mid)
+        account = accounts[mid]
+        charts = None
+        if chart_time is not None:
+            since, until, charts = account.get("charts", (0, 0, None))
+            if not since <= chart_time < until:
+                until, charts = chart_counts(account["by_kind"]["all"], chart_time)
+                account["charts"] = chart_time, until, charts
+        return _event_cache["revision"], account, charts
 
 
 def read_pid():
@@ -300,42 +303,33 @@ def write_collection_settings(changes):
         return settings
 
 
-def collector_start(args=None):
+def collector_start(*, explicit=True):
+    from bili_client import ensure_watchdog
+
+    if not explicit and os.path.isfile(DISABLED_FILE):
+        return "已停止（手动暂停）"
     settings = collection_settings()
     if (settings.get("collection_mode") == "manual"
             and not settings.get("manual_rooms")):
         return "手动采集模式尚未选择直播间"
-    try:
-        os.remove(DISABLED_FILE)   # 解除「停止采集」标记，守护进程才会代管
-    except OSError:
-        pass
+    if runtime.read_status(HERE).get("kind") == runtime.LOGIN_REQUIRED:
+        return runtime.LOGIN_MESSAGE
+    with _settings_lock:
+        if explicit or not os.path.isfile(COLLECTOR_ARGS_FILE):
+            with open(COLLECTOR_ARGS_FILE, "w", encoding="utf-8") as fh:
+                json.dump(collection_args(settings), fh, ensure_ascii=False, indent=1)
+    if explicit:
+        try:
+            os.remove(DISABLED_FILE)   # 解除「停止采集」标记，守护进程才会代管
+        except FileNotFoundError:
+            pass
     current = read_pid()
     if current and pid_alive(current):
         return "已在运行"
-    argv = collection_args(settings)
-    if getattr(sys, "frozen", False):
-        cmd = [sys.executable] + argv
-    else:
-        cmd = [PYTHONW, os.path.join(HERE, "bili_live.py")] + argv
-    if args:
-        cmd.extend(args)
-    kwargs = {"cwd": HERE, "creationflags": CREATE_NO_WINDOW}
-    log_fh = None
-    try:
-        log_fh = open(os.path.join(HERE, "collector.log"), "a", encoding="utf-8")
-        kwargs["stdout"] = log_fh
-        kwargs["stderr"] = subprocess.STDOUT
-    except OSError:
-        kwargs["stdout"] = subprocess.DEVNULL
-        kwargs["stderr"] = subprocess.DEVNULL
-    try:
-        proc = subprocess.Popen(cmd, env=dict(os.environ, PYTHONUNBUFFERED="1"), **kwargs)
-    finally:
-        if log_fh:
-            log_fh.close()
-    with open(PID_FILE, "w", encoding="utf-8") as fh:
-        fh.write(str(proc.pid))
-    return "已启动 (PID %d)" % proc.pid
+    if explicit:
+        runtime.request_start(HERE)
+    ensure_watchdog()
+    return "已通知守护进程启动采集"
 
 
 def collector_stop():
@@ -391,33 +385,62 @@ def room_names(rooms):
     return {r["roomid"]: r.get("uname") or "" for r in rooms}
 
 
-def known_room_names(rooms):
-    """合并房间清单、旧历史与 v3 历史中的频道名称。"""
-    names = room_names(rooms)
-    try:
-        with open(os.path.join(HERE, "danmakus_history.json"), "r", encoding="utf-8") as fh:
-            for channel in json.load(fh).get("channels", []):
-                data = channel.get("channel") or {}
-                room_id = data.get("roomId")
-                if room_id and data.get("uName"):
-                    names[room_id] = data["uName"]
-    except Exception:
-        pass
-    try:
-        with open(os.path.join(L.DATA_DIR, "danmakus_v3_snapshot.json"),
-                  "r", encoding="utf-8") as fh:
-            for item in (json.load(fh).get("items") or []):
-                data = item.get("channel") or {}
-                room_id = data.get("roomId")
-                if room_id and data.get("uName"):
-                    names[room_id] = data["uName"]
-    except Exception:
-        pass
-    return names
+def cached_room_file(path, field):
+    key = file_signature(path)
+    empty = [] if field == "rooms" else {}
+    previous = _room_files.get(field, ((None, None, None), empty))
+    previous_key = previous[0]
+    if key == previous_key:
+        return previous
+
+    data = empty
+    if key[1] is not None:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                items = json.load(fh).get(field) or []
+            if not isinstance(items, list):
+                raise ValueError("房间数据应为列表")
+            if field == "rooms":
+                data = items
+            else:
+                for item in items:
+                    channel = item.get("channel") or {}
+                    if channel.get("roomId") and channel.get("uName"):
+                        data[channel["roomId"]] = channel["uName"]
+        except (OSError, ValueError, TypeError, AttributeError):
+            # 写文件时可以保留同一路径的上次结果，下次读取会重试。
+            return previous if path == previous_key[0] else ((path, None, None), empty)
+    entry = key, data
+    _room_files[field] = entry
+    return entry
+
+
+def known_room_names():
+    """缓存房间清单、旧历史与 v3 历史，保持原有名称覆盖顺序。"""
+    with _room_lock:
+        rooms_key, rooms = cached_room_file(L.ROOMS_FILE, "rooms")
+        history_key, history = cached_room_file(os.path.join(HERE, "danmakus_history.json"), "channels")
+        snapshot_key, snapshot = cached_room_file(os.path.join(L.DATA_DIR, "danmakus_v3_snapshot.json"), "items")
+        key = rooms_key, history_key, snapshot_key
+        if key != _room_cache.get("key"):
+            names = room_names(rooms) | history | snapshot
+            if names != _room_cache["names"]:
+                _room_cache["revision"] += 1
+            _room_cache.update(key=key, names=names)
+        return rooms, _room_cache["names"], _room_cache["revision"]
 
 
 KIND_MAP = {"DANMU_MSG": "弹幕", "SEND_GIFT": "礼物", "GUARD_BUY": "上舰",
             "SUPER_CHAT_MESSAGE": "醒目留言"}
+
+EVENT_FILTERS = {
+    "danmu": lambda e: e["cmd"] == "DANMU_MSG",
+    "gift": lambda e: e["cmd"] == "SEND_GIFT",
+    "sc": lambda e: e["cmd"] == "SUPER_CHAT_MESSAGE",
+    "guard": lambda e: e["cmd"] == "GUARD_BUY",
+    "enter": lambda e: e["cmd"].startswith(("ENTRY_EFFECT", "INTERACT_WORD")),
+    "manual": lambda e: e.get("src") == "manual",
+}
 
 
 def event_item(e, names):
@@ -444,19 +467,10 @@ def event_item(e, names):
 
 def events_payload(kind="all", limit=100, offset=0):
     """按分类返回明细；kind 可选 all/danmu/gift/sc/guard/enter/manual。"""
-    rooms = load_rooms()
-    names = known_room_names(rooms)
-    events = L.dedupe_events(L.account_events(events_cached(), L.cookie_uid()))
-    rules = {
-        "danmu": lambda e: e["cmd"] == "DANMU_MSG",
-        "gift": lambda e: e["cmd"] == "SEND_GIFT",
-        "sc": lambda e: e["cmd"] == "SUPER_CHAT_MESSAGE",
-        "guard": lambda e: e["cmd"] == "GUARD_BUY",
-        "enter": lambda e: e["cmd"].startswith(("ENTRY_EFFECT", "INTERACT_WORD")),
-        "manual": lambda e: e.get("src") == "manual",
-    }
-    sel = [e for e in events if rules.get(kind, lambda x: True)(e)]
-    sel.sort(key=lambda e: -(e.get("ts") or 0))
+    _, names, _ = known_room_names()
+    _, account, _ = events_cached(L.cookie_uid())
+    by_kind = account["by_kind"]
+    sel = by_kind.get(kind, by_kind["all"])
     total = len(sel)
     limit = max(1, min(2000, int(limit or 100)))
     offset = max(0, int(offset or 0))
@@ -476,45 +490,70 @@ def events_payload(kind="all", limit=100, offset=0):
     }
 
 
-def build_state():
-    rooms = load_rooms()
-    names = known_room_names(rooms)
-    mid = L.cookie_uid()
-    events = L.account_events(events_cached(), mid)
-    src = L.src_compare(events)
+def account_summary(events, mid):
+    events = L.account_events(events, mid)
     mine = L.dedupe_events(events)
-    kinds = {
-        "danmu": sum(1 for e in mine if e["cmd"] == "DANMU_MSG"),
-        "gift": sum(1 for e in mine if e["cmd"] == "SEND_GIFT"),
-        "guard": sum(1 for e in mine if e["cmd"] == "GUARD_BUY"),
-        "sc": sum(1 for e in mine if e["cmd"] == "SUPER_CHAT_MESSAGE"),
+    ordered = sorted(mine, key=lambda e: -(e.get("ts") or 0))
+    by_kind = {kind: [e for e in ordered if matches(e)]
+               for kind, matches in EVENT_FILTERS.items()}
+    by_kind["all"] = ordered
+    counts = {kind: len(by_kind[kind]) for kind in ("danmu", "gift", "guard", "sc", "enter")}
+    counts.update({
+        "total": len(mine),
+        "all_events": len(mine),
         "interact": sum(1 for e in mine
                         if (e["cmd"].startswith("INTERACT_WORD")
                             and e.get("interact") != "进入直播间")
                         or e["cmd"] in ("DANMU_MSG", "SEND_GIFT", "GUARD_BUY",
                                         "SUPER_CHAT_MESSAGE", "LIKE_INFO_V3_CLICK")),
-        "enter": sum(1 for e in mine if e["cmd"].startswith(("INTERACT_WORD", "ENTRY_EFFECT"))),
-    }
-    now = time.time()
-    hourly = [0] * 24
-    daily = {}
-    for e in mine:
-        ts = (e.get("ts") or 0) / 1000.0
-        if not ts or now - ts > 30 * 86400:
-            continue
-        dt = datetime.fromtimestamp(ts, TZ)
-        if (dt.date() == datetime.now(TZ).date()):
-            hourly[dt.hour] += 1
-        daily[dt.strftime("%m-%d")] = daily.get(dt.strftime("%m-%d"), 0) + 1
+    })
     by_room = {}
     for e in mine:
-        if e["cmd"].startswith("MESSAGEBOX"):
+        if not e["cmd"].startswith("MESSAGEBOX"):
+            room = e.get("room")
+            by_room[room] = by_room.get(room, 0) + 1
+    return {
+        "by_kind": by_kind,
+        "counts": counts,
+        "src": L.src_compare(events),
+        "spend": L.spend_summary(mine),
+        "by_room": sorted(by_room.items(), key=lambda item: -item[1])[:12],
+    }
+
+
+def chart_counts(events, now):
+    today = datetime.fromtimestamp(now, TZ).date()
+    tomorrow = today + timedelta(days=1)
+    expires = datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=TZ).timestamp()
+    hourly = [0] * 24
+    daily = {}
+    for e in events:
+        ts = (e.get("ts") or 0) / 1000.0
+        cutoff = ts + 30 * 86400
+        if not ts or cutoff <= now:
             continue
-        by_room[e.get("room")] = by_room.get(e.get("room"), 0) + 1
+        expires = min(expires, cutoff)
+        dt = datetime.fromtimestamp(ts, TZ)
+        if dt.date() == today:
+            hourly[dt.hour] += 1
+        day = dt.strftime("%m-%d")
+        daily[day] = daily.get(day, 0) + 1
+    return expires, {"hourly": hourly, "daily": sorted(daily.items())}
+
+
+def build_state():
+    rooms, names, room_revision = known_room_names()
+    mid = L.cookie_uid()
+    now = time.time()
+    event_revision, account, charts = events_cached(mid, chart_time=now)
     assets = L.account_snapshot(mid)
-    recent = [event_item(e, names) for e in sorted(mine, key=lambda x: -(x.get("ts") or 0))[:200]]
     pid = read_pid()
-    collector_running = bool(pid and pid_alive(pid))
+    retry = runtime.read_status(HERE)
+    notice = runtime.status_message(retry)
+    disabled = os.path.isfile(DISABLED_FILE)
+    if disabled and retry.get("kind") != runtime.LOGIN_REQUIRED:
+        notice = "已停止（手动暂停）"
+    collector_running = bool(not notice and pid and pid_alive(pid))
     w = assets.get("wealth_info") or {}
     selection = collection_settings()
     manual_rooms = set(selection.get("manual_rooms") or [])
@@ -534,6 +573,7 @@ def build_state():
         "collector": {
             "running": collector_running,
             "pid": pid,
+            "notice": notice,
             "log_tail": tail(os.path.join(HERE, "collector.log"), 6),
         },
         "assets": {
@@ -541,29 +581,19 @@ def build_state():
             "wealth": w.get("level", "-"), "wealth_total": w.get("level_total_score", "-"),
             "intimacy": assets.get("user_intimacy", "-"),
         },
-        "counts": dict(kinds, total=len(mine), all_events=len(mine)),
-        "spend": L.spend_summary(mine),
+        "counts": account["counts"],
+        "spend": account["spend"],
         "collection": {
             "mode": selection.get("collection_mode", "auto"),
             "manual_rooms": sorted(manual_rooms),
         },
-        "src": src,
-        "hourly": hourly,
-        "daily": sorted(daily.items()),
-        "by_room": sorted([(names.get(r) or str(r), c) for r, c in by_room.items()],
-                          key=lambda x: -x[1])[:12],
+        "src": account["src"],
+        **charts,
+        "by_room": [(names.get(r) or str(r), c) for r, c in account["by_room"]],
         "rooms": room_rows,
-        "recent": recent,
+        "events_version": "%d:%d" % (event_revision, room_revision),
         "updated": datetime.now(TZ).strftime("%H:%M:%S"),
     }
-
-
-def tail(path, lines):
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            return [x.rstrip() for x in fh.readlines()[-lines:]]
-    except Exception:
-        return []
 
 
 def refresh_live_status():
@@ -588,10 +618,7 @@ def refresh_live_status():
 
 
 
-PAGE = r"""<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DD轨迹 · 互动记录</title>
-<style>
+PAGE_STYLE = """
 :root{--bg:#0e1119;--card:#171c28;--line:#29304a;--fg:#e9eefb;--dim:#8b9ac0;
 --pink:#fb7299;--blue:#00aeec;--ok:#3ddc97;--warn:#ffb454}
 *{box-sizing:border-box}
@@ -636,6 +663,10 @@ border-radius:8px;padding:6px 8px}
 .muted{color:var(--dim);font-size:12px}
 pre{margin:0;font-size:11.5px;color:var(--dim);white-space:pre-wrap;max-height:110px;overflow:auto}
 .toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#dashboardMeta,#recentFilter,#collectionMode{margin-bottom:10px}
+.chart-caption{margin-top:6px}
+.room-add{margin-bottom:12px}
+.warning{color:var(--warn)}
 input[type=text]{background:#0d1119;border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:7px 11px;width:150px}
 #toast{position:fixed;top:66px;right:22px;z-index:99;padding:10px 16px;border-radius:10px;
 background:linear-gradient(90deg,var(--blue),var(--pink));color:#fff;font-size:13px;
@@ -643,14 +674,21 @@ opacity:0;transform:translateY(-10px);transition:all .25s ease;pointer-events:no
 box-shadow:0 8px 22px rgba(0,0,0,.4)}
 #toast.err{background:linear-gradient(90deg,#e74c3c,#c0392b)}
 #toast.show{opacity:1;transform:translateY(0)}
-</style></head><body>
+"""
+
+PAGE = """<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DD轨迹 · 互动记录</title>
+<link rel="stylesheet" href="/console.css">
+<script src="/console.js" defer></script>
+</head><body>
 <div id="toast"></div>
 <header>
   <h1>DD轨迹 · 互动记录</h1>
   <span id="status" class="muted"><span class="dot off"></span>加载中…</span>
 </header>
-<main>
-  <div class="muted" style="margin-bottom:10px">数据每 3 秒自动刷新 · 最后更新 <span id="updated">-</span></div>
+<main id="dashboard" hidden>
+  <div class="muted" id="dashboardMeta">数据每 3 秒自动刷新 · 最后更新 <span id="updated">-</span></div>
   <div class="cards" id="cards"></div>
   <h2>消费统计</h2>
   <div class="cards" id="spendcards"></div>
@@ -658,12 +696,12 @@ box-shadow:0 8px 22px rgba(0,0,0,.4)}
   <div class="cards" id="mycards"></div>
   <h2>今日事件分布（按小时）</h2>
   <div class="panel"><div class="bars" id="hourly"></div>
-    <div class="muted" style="margin-top:6px">0 时 → 23 时</div></div>
+    <div class="muted chart-caption">0 时 → 23 时</div></div>
   <h2>我参与最多的直播间</h2>
   <div class="panel" id="byroom"></div>
   <h2>我的记录 <span class="muted" id="recentCount"></span></h2>
   <div class="panel">
-    <div class="toolbar" id="recentFilter" style="margin-bottom:10px">
+    <div class="toolbar" id="recentFilter">
       <button class="chip on" data-kind="all">全部</button>
       <button class="chip" data-kind="danmu">弹幕</button>
       <button class="chip" data-kind="gift">礼物</button>
@@ -685,13 +723,13 @@ box-shadow:0 8px 22px rgba(0,0,0,.4)}
   <div class="panel" id="src"></div>
   <h2>直播间管理</h2>
   <div class="panel">
-    <div class="toolbar" id="collectionMode" style="margin-bottom:10px">
+    <div class="toolbar" id="collectionMode">
       <span class="muted">采集模式</span>
       <button class="chip on" data-mode="auto">自动采集全部开播</button>
       <button class="chip" data-mode="manual">手动选择本次采集</button>
       <span class="muted" id="collectionModeHint"></span>
     </div>
-    <div class="toolbar" style="margin-bottom:12px">
+    <div class="toolbar room-add">
       <input type="text" id="roomInput" placeholder="直播间号">
       <button id="btnAdd">添加</button>
       <button id="btnDiscover">从关注列表重新发现</button>
@@ -710,10 +748,49 @@ box-shadow:0 8px 22px rgba(0,0,0,.4)}
   <h2>运行日志</h2>
   <div class="panel"><pre id="log"></pre></div>
 </main>
-<script>
+</body></html>"""
+
+PAGE_SCRIPT = r"""
 const $=s=>document.querySelector(s);
-const API_TOKEN=new URLSearchParams(location.search).get('token')||'';
-let recentKind='all', lastCount=-1, lastUid=null, recentPage=1, recentPages=1;
+function readToken(){
+  const token=new URLSearchParams(location.hash.slice(1)).get('token');
+  if(location.hash||location.search)history.replaceState(null,'',location.pathname);
+  const key='ddtracker-api-token';
+  try{
+    if(token)sessionStorage.setItem(key,token);
+    return token||sessionStorage.getItem(key)||'';
+  }catch(error){return token||'';}
+}
+const API_TOKEN=readToken();
+let authExpired=false;
+function showOpenFromClient(){
+  $('#dashboard').hidden=true;
+  $('#status').textContent='请从 DD轨迹 客户端重新打开互动记录。';
+}
+function element(tag,text=null,classes=''){
+  const node=document.createElement(tag);
+  if(text!==null)node.textContent=text;
+  if(classes)node.className=classes;
+  return node;
+}
+function row(...cells){
+  const tr=element('tr');
+  tr.append(...cells);
+  return tr;
+}
+function renderTable(table,headings,rows,emptyText,numericColumn=-1){
+  const head=element('thead'), body=element('tbody');
+  head.append(row(...headings.map((text,i)=>element('th',text,i===numericColumn?'num':''))));
+  if(rows.length){
+    body.append(...rows);
+  }else{
+    const cell=element('td',emptyText,'muted');
+    cell.colSpan=headings.length;
+    body.append(row(cell));
+  }
+  table.replaceChildren(head,body);
+}
+let recentKind='all', lastVersion=null, lastUid=null, recentPage=1, recentPages=1;
 const RECENT_PAGE_SIZE=100;
 let recentRequest=0;
 let latestRooms=[], roomSearchText='', roomPage=1, roomPages=1, roomMode='auto';
@@ -732,12 +809,13 @@ async function loadRecent(){
   $('#recentNext').disabled=!d.has_next;
   $('#recentJump').value=d.page;
   $('#recentJump').max=d.pages;
-  $('#recent').innerHTML='<thead><tr><th>时间</th><th>直播间</th><th>类型</th><th>内容</th><th class="num">金额</th><th>来源</th></tr></thead><tbody>'+
-    (d.items.map(e=>`<tr><td>${e.time}</td><td>${esc(e.room)}</td><td>${e.kind}</td>`+
-     `<td>${esc(e.text)||'—'}${e.extra?' '+esc(e.extra):''}</td>`+
-     `<td class="num">${e.amount>0?'¥'+e.amount.toFixed(2):'—'}</td>`+
-     `<td class="muted">${e.src==='manual'?'手动':e.src==='backfill'?'回补':e.src==='danmakus'?'导入':'实时'}</td></tr>`).join('')||
-     '<tr><td colspan="6" class="muted">该分类暂无记录</td></tr>')+'</tbody>';
+  const rows=d.items.map(e=>row(
+    element('td',e.time), element('td',e.room), element('td',e.kind),
+    element('td',(e.text||'—')+(e.extra?' '+e.extra:'')),
+    element('td',e.amount>0?'¥'+Number(e.amount).toFixed(2):'—','num'),
+    element('td',e.src==='manual'?'手动':e.src==='backfill'?'回补':e.src==='danmakus'?'导入':'实时','muted')
+  ));
+  renderTable($('#recent'),['时间','直播间','类型','内容','金额','来源'],rows,'该分类暂无记录',4);
 }
 function gotoRecentPage(page){
   const target=Math.max(1,Math.min(recentPages,Number(page)||1));
@@ -754,29 +832,64 @@ $('#recentGo').onclick=()=>gotoRecentPage($('#recentJump').value);
 $('#recentJump').addEventListener('keydown',e=>{
   if(e.key==='Enter')gotoRecentPage($('#recentJump').value);
 });
-async function api(path,opt={}){const headers=new Headers(opt.headers||{});
+async function api(path,opt={}){
+  const headers=new Headers(opt.headers||{});
   headers.set('X-DD-Token',API_TOKEN);
-  const r=await fetch(path,{...opt,headers});
+  const r=await fetch(path,{...opt,headers,credentials:'omit'});
+  if(r.status===403){
+    authExpired=true;
+    showOpenFromClient();
+  }
   if(!r.ok)throw new Error('HTTP '+r.status);
-  return r.json();}
-function cards(el,items){el.innerHTML=items.map(([k,v])=>
-  `<div class="card"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');}
-function bars(el,arr){const m=Math.max(1,...arr);el.innerHTML=arr.map((n,i)=>
-  `<div style="height:${Math.round(n/m*100)}%" title="${i}时 · ${n} 条"></div>`).join('');}
-function bars2(el,arr){const t=arr.reduce((a,b)=>a+b[1],0)||1;el.innerHTML=arr.map(([k,n])=>
-  `<div class="row"><div class="label">${k}</div><div class="track"><div class="fill" style="width:${n/t*100}%"></div></div><div class="num">${n}</div></div>`).join('')||'<div class="muted">暂无数据</div>';}
+  return r.json();
+}
+function cards(el,items){
+  el.replaceChildren(...items.map(([name,value])=>{
+    const card=element('div',null,'card');
+    card.append(element('div',name,'k'),element('div',value,'v'));
+    return card;
+  }));
+}
+function bars(el,arr){
+  const maximum=Math.max(1,...arr);
+  el.replaceChildren(...arr.map((count,hour)=>{
+    const bar=element('div');
+    bar.style.height=`${Math.round(count/maximum*100)}%`;
+    bar.title=`${hour}时 · ${count} 条`;
+    return bar;
+  }));
+}
+function bars2(el,arr){
+  const total=arr.reduce((sum,[,count])=>sum+count,0)||1;
+  const rows=arr.map(([name,count])=>{
+    const line=element('div',null,'row');
+    const track=element('div',null,'track'), fill=element('div',null,'fill');
+    fill.style.width=`${count/total*100}%`;
+    track.append(fill);
+    line.append(element('div',name,'label'),track,element('div',count,'num'));
+    return line;
+  });
+  el.replaceChildren(...(rows.length?rows:[element('div','暂无数据','muted')]));
+}
 function renderRooms(){
   const q=roomSearchText.trim().toLowerCase();
   const list=latestRooms.filter(x=>!q||String(x.uname||'').toLowerCase().includes(q)||String(x.roomid).includes(q));
   roomPages=Math.max(1,Math.ceil(list.length/ROOM_PAGE_SIZE));
   roomPage=Math.max(1,Math.min(roomPage,roomPages));
   const pageRows=list.slice((roomPage-1)*ROOM_PAGE_SIZE,roomPage*ROOM_PAGE_SIZE);
-  const rm=$('#rooms');rm.innerHTML='<thead><tr><th>状态</th><th>主播</th><th>直播间号</th><th>人气</th><th>采集</th></tr></thead><tbody>'+
-    (pageRows.map(x=>`<tr><td>${x.live?'<span class="pill live">直播中</span>':'<span class="pill">未开播</span>'}</td>`+
-     `<td>${esc(x.uname)}</td><td>${x.roomid}</td><td>${x.online}</td>`+
-     `<td><button class="chip ${roomMode==='manual'&&x.selected?'on':''}" ${roomMode==='auto'?'disabled':''} `+
-     `onclick="selectRoom(${x.roomid})">${roomMode==='auto'?'自动':x.selected?'已选择':'选择'}</button></td></tr>`).join('')||
-     '<tr><td colspan="5" class="muted">没有匹配的直播间</td></tr>')+'</tbody>';
+  const automatic=roomMode==='auto';
+  const rows=pageRows.map(room=>{
+    const status=element('td');
+    status.append(element('span',room.live?'直播中':'未开播',room.live?'pill live':'pill'));
+    const action=element('td');
+    const button=element('button',automatic?'自动':room.selected?'已选择':'选择',
+      !automatic&&room.selected?'chip on':'chip');
+    button.disabled=automatic;
+    button.addEventListener('click',()=>post('/api/rooms/select',{roomid:room.roomid}));
+    action.append(button);
+    return row(status,element('td',room.uname),element('td',room.roomid),element('td',room.online),action);
+  });
+  renderTable($('#rooms'),['状态','主播','直播间号','人气','采集'],rows,'没有匹配的直播间');
   $('#roomCount').textContent=`共 ${latestRooms.length} 个，开播 ${latestRooms.filter(x=>x.live).length} 个，匹配 ${list.length} 个`;
   $('#roomPageInfo').textContent=`第 ${roomPage} / ${roomPages} 页`;
   $('#roomPrev').disabled=roomPage<=1; $('#roomNext').disabled=roomPage>=roomPages;
@@ -786,10 +899,12 @@ function renderRooms(){
     '自动连接全部开播房间' : `已选择 ${latestRooms.filter(x=>x.selected).length} 个房间`;
 }
 function goRoomPage(page){roomPage=Math.max(1,Math.min(roomPages,Number(page)||1));renderRooms();}
-async function refresh(){
+async function renderState(){
   const s=await api('/api/state');
-  $('#status').innerHTML=`<span class="dot ${s.collector.running?'on':'off'}"></span>`+
-    (s.collector.running?`采集运行中 · PID ${s.collector.pid}`:'采集未运行');
+  if(document.hidden||authExpired)return;
+  $('#dashboard').hidden=false;
+  $('#status').replaceChildren(element('span',null,s.collector.running?'dot on':'dot off'),
+    s.collector.notice||(s.collector.running?`采集运行中 · PID ${s.collector.pid}`:'采集未运行'));
   $('#updated').textContent=s.updated;
   cards($('#cards'),[
     ['B币',s.assets.coin],
@@ -806,17 +921,36 @@ async function refresh(){
     ['醒目留言',s.counts.sc],['进入直播间',s.counts.enter]]);
   bars($('#hourly'),s.hourly);
   bars2($('#byroom'),s.by_room);
-  $('#src').innerHTML=`实时流弹幕 <b>${s.src.live}</b> ｜ 回补弹幕 <b>${s.src.backfill}</b> ｜ `+
-    `两路重叠 <b>${s.src.both}</b> ｜ 仅回补有（实时流可能漏记） <b style="color:var(--warn)">${s.src.backfill_only}</b> ｜ `+
-    `仅实时流有 <b>${s.src.live_only}</b>`;
-  if (lastUid !== s.uid) { lastUid=s.uid; recentPage=1; lastCount=-1; }
-  if (s.counts.all_events !== lastCount) { lastCount = s.counts.all_events; loadRecent(); }
+  $('#src').replaceChildren('实时流弹幕 ',element('b',s.src.live),' ｜ 回补弹幕 ',element('b',s.src.backfill),
+    ' ｜ 两路重叠 ',element('b',s.src.both),' ｜ 仅回补有（实时流可能漏记） ',element('b',s.src.backfill_only,'warning'),
+    ' ｜ 仅实时流有 ',element('b',s.src.live_only));
+  if(lastUid!==s.uid){lastUid=s.uid; recentPage=1; lastVersion=null;}
+  if(lastVersion!==s.events_version){
+    lastVersion=s.events_version;
+    loadRecent().catch(error=>{
+      if(lastUid===s.uid&&lastVersion===s.events_version)lastVersion=null;
+      console.error(error);
+    });
+  }
   roomMode=s.collection?.mode||'auto';
   latestRooms=s.rooms;
   renderRooms();
   $('#log').textContent=s.collector.log_tail.join('\n');
 }
-function esc(t){return String(t??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+let stateRequest=null, refreshTimer=null;
+function refresh(){
+  if(document.hidden||authExpired||!API_TOKEN)return Promise.resolve();
+  if(!stateRequest)stateRequest=renderState().finally(()=>{stateRequest=null;});
+  return stateRequest;
+}
+function pollState(){
+  clearTimeout(refreshTimer);
+  if(document.hidden||authExpired||!API_TOKEN)return;
+  refresh().catch(error=>console.error(error)).finally(()=>{
+    clearTimeout(refreshTimer);
+    if(!document.hidden&&!authExpired)refreshTimer=setTimeout(pollState,3000);
+  });
+}
 let toastTimer=null;
 function toast(msg,ok){const el=$('#toast');el.textContent=msg;
   el.className=(ok===false?'err ':'')+'show';
@@ -826,11 +960,11 @@ async function post(p,b){
   try{
     const r=await api(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});
     toast(r.msg||'完成', r.ok!==false);
+    if(stateRequest)await stateRequest.catch(()=>{});
     await refresh();
     return r;
   }catch(e){ toast('请求失败：'+e.message,false); }
 }
-window.selectRoom=id=>post('/api/rooms/select',{roomid:id});
 $('#btnAdd').onclick=()=>{const v=$('#roomInput').value.trim();if(v)post('/api/rooms/add',{roomid:v});};
 $('#btnDiscover').onclick=()=>post('/api/discover');
 document.querySelectorAll('#collectionMode .chip').forEach(b=>{
@@ -841,8 +975,19 @@ $('#roomPrev').onclick=()=>goRoomPage(roomPage-1);
 $('#roomNext').onclick=()=>goRoomPage(roomPage+1);
 $('#roomGo').onclick=()=>goRoomPage($('#roomJump').value);
 $('#roomJump').addEventListener('keydown',e=>{if(e.key==='Enter')goRoomPage($('#roomJump').value);});
-refresh();setInterval(refresh,3000);
-</script></body></html>"""
+document.addEventListener('visibilitychange',pollState);
+window.addEventListener('hashchange',()=>{
+  if(new URLSearchParams(location.hash.slice(1)).has('token'))location.reload();
+});
+if(API_TOKEN)pollState();
+else showOpenFromClient();
+"""
+
+
+CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+    "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -858,29 +1003,33 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         self.end_headers()
         self.wfile.write(body)
 
     def _authorized(self):
-        query = parse_qs(urlparse(self.path).query)
-        supplied = (self.headers.get("X-DD-Token")
-                    or (query.get("token") or [""])[0])
-        return bool(_api_token and supplied and
+        supplied = self.headers.get("X-DD-Token", "")
+        return bool(_api_token and supplied.isascii() and
                     hmac.compare_digest(supplied, _api_token))
 
     def do_GET(self):
-        if not self._authorized():
-            return self._send(403, json.dumps({"error": "forbidden"}))
-        path = urlparse(self.path).path
+        target = urlparse(self.path)
+        path = target.path
         if path in ("/", "/index.html"):
             return self._send(200, PAGE, "text/html; charset=utf-8")
+        if path == "/console.js":
+            return self._send(200, PAGE_SCRIPT, "text/javascript; charset=utf-8")
+        if path == "/console.css":
+            return self._send(200, PAGE_STYLE, "text/css; charset=utf-8")
+        if not self._authorized():
+            return self._send(403, json.dumps({"error": "forbidden"}))
         if path == "/api/state":
             return self._send(200, json.dumps(build_state(), ensure_ascii=False))
         if path == "/api/manual":
             return self._send(200, json.dumps(
                 L.manual_schema(), ensure_ascii=False))
         if path == "/api/events":
-            q = parse_qs(urlparse(self.path).query)
+            q = parse_qs(target.query)
             kind = (q.get("kind") or ["all"])[0]
             try:
                 limit = max(1, min(2000, int((q.get("limit") or ["100"])[0])))
@@ -984,18 +1133,23 @@ def main():
                 break
             time.sleep(0.25)
         existing_token = read_api_token()
-        url = ("http://127.0.0.1:%d/?token=%s" % (PORT, existing_token)
-               if existing_token else "http://127.0.0.1:%d/" % PORT)
         print("控制台已经在运行：%s" % public_url())
         if "--no-browser" not in sys.argv and console_port_open() and existing_token:
-            webbrowser.open(url)
+            webbrowser.open(local_url(existing_token))
         return
+    if not _HAD_STDOUT and sys.stdout is None:
+        try:
+            rotate_log(CONSOLE_LOG)
+            sys.stdout = open(CONSOLE_LOG, "a", encoding="utf-8", buffering=1)
+            sys.stderr = sys.stdout
+        except OSError:
+            pass
     create_api_token()
     url = local_url()
     threading.Thread(target=refresh_live_status, daemon=True).start()
     # 采集器的生命周期由 bili_watchdog.py 独立守护；这里只是兜底，且尊重「停止采集」标记
     if not os.path.isfile(DISABLED_FILE) and not read_pid():
-        collector_start()
+        collector_start(explicit=False)
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
         srv.daemon_threads = True
@@ -1004,10 +1158,8 @@ def main():
         if console_port_open():
             print("已有控制台在监听，本次进程退出。")
             existing_token = read_api_token()
-            url = ("http://127.0.0.1:%d/?token=%s" % (PORT, existing_token)
-                   if existing_token else "http://127.0.0.1:%d/" % PORT)
             if "--no-browser" not in sys.argv and existing_token:
-                webbrowser.open(url)
+                webbrowser.open(local_url(existing_token))
             return
         raise
     write_ready()

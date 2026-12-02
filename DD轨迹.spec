@@ -1,14 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
 from pathlib import Path
 
 ROOT = Path(SPECPATH)
+version_file = Path(workpath) / "ddtracker-version.txt"
+version_file.write_text(os.environ.get("DDTRACKER_BUILD_TAG") or "v1.2.3", encoding="ascii")
 
 a = Analysis(
     [str(ROOT / "bili_client.py")],
     pathex=[str(ROOT)],
     binaries=[],
-    datas=[],
+    datas=[(str(version_file), ".")],
     hiddenimports=[
         "bili_live",
         "bili_live_ui",

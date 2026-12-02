@@ -11,11 +11,16 @@ collector.alive
 collector.pid
 collector.args.json
 collector.disabled
+collector.start
+collector.retry.json
+collector.retry.tmp
 watchdog.alive
 watchdog.pid
 console.ready
 console.token
 *.log
+*.log.[1-3]
+*.log.rotating
 
 # Personal and historical data
 data.json

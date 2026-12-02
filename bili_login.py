@@ -139,6 +139,10 @@ def extract_cookie(poll_data, set_cookie):
     return "; ".join("%s=%s" % (k, v) for k, v in pairs.items())
 
 
+class LoginRequiredError(RuntimeError):
+    """B 站明确判定当前凭证未登录。"""
+
+
 def fetch_login_nav(cookie):
     req = urllib.request.Request(NAV, headers={
         "User-Agent": UA,
@@ -153,6 +157,10 @@ def fetch_login_nav(cookie):
     except (OSError, ValueError) as exc:
         raise RuntimeError("暂时无法查询 B 站账号信息，请检查网络后重新扫码。") from exc
     nav = result.get("data") if isinstance(result, dict) else None
+    if isinstance(result, dict) and (
+            result.get("code") == -101 or (result.get("code") == 0
+            and isinstance(nav, dict) and nav.get("isLogin") is False)):
+        raise LoginRequiredError("B 站未确认当前账号的 UID，请重新扫码。")
     if (not isinstance(nav, dict) or result.get("code") != 0
             or not nav.get("isLogin") or not valid_uid(nav.get("mid"))):
         raise RuntimeError("B 站未确认当前账号的 UID，请重新扫码。")

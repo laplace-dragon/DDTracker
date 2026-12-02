@@ -25,6 +25,8 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
       - name: Build
+        env:
+          DDTRACKER_BUILD_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
         run: python -m PyInstaller --noconfirm --clean ".\DD轨迹.spec"
       - uses: actions/upload-artifact@v4
         with:
@@ -52,12 +54,16 @@ jobs:
             $sums += "$hash  $($_.Name)"
           }
           $sumsPath = Join-Path $package "SHA256SUMS.txt"
-          Set-Content -LiteralPath $sumsPath -Value ($sums -join "`n") -Encoding ascii
+          Set-Content -LiteralPath $sumsPath -Value (($sums -join "`n") + "`n") -Encoding utf8NoBOM -NoNewline
+          $manifest = Get-Content -LiteralPath $sumsPath -Encoding utf8 -Raw
+          if ($manifest -notmatch '(?m)^[0-9a-f]{64}  DD轨迹\.exe$' -or $manifest -match '[\r?]') {
+            throw 'SHA256SUMS.txt 中的文件名或校验条目无效。'
+          }
           $zip = Join-Path $PWD "package/DDTracker-Windows-$env:RELEASE_TAG.zip"
           if (Test-Path $zip) { Remove-Item -LiteralPath $zip -Force }
           Compress-Archive -Path (Join-Path $package "*") -DestinationPath $zip -CompressionLevel Optimal
           $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          Set-Content -LiteralPath "$zip.sha256" -Value "$zipHash  DDTracker-Windows-$env:RELEASE_TAG.zip" -Encoding ascii
+          Set-Content -LiteralPath "$zip.sha256" -Value "$zipHash  DDTracker-Windows-$env:RELEASE_TAG.zip`n" -Encoding ascii -NoNewline
           "ZIP_SHA256=$zipHash" >> $env:GITHUB_STEP_SUMMARY
           "EXE_SHA256=$((Get-FileHash 'dist/DD轨迹.exe' -Algorithm SHA256).Hash)" >> $env:GITHUB_STEP_SUMMARY
       - name: Upload release asset

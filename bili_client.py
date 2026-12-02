@@ -26,6 +26,10 @@ import urllib.request
 import webbrowser
 from ctypes import wintypes
 
+import collector_runtime as runtime
+from log_tail import tail
+from runtime_log import rotate_log
+
 FROZEN = bool(getattr(sys, "frozen", False))
 APP_DIR = (os.path.dirname(os.path.abspath(sys.executable)) if FROZEN
            else os.path.dirname(os.path.abspath(__file__)))
@@ -166,6 +170,8 @@ def load_settings():
 def logged_in():
     from bili_login import cookie_fields, valid_uid
 
+    if runtime.read_status(APP_DIR).get("kind") == runtime.LOGIN_REQUIRED:
+        return False
     try:
         with open(os.path.join(APP_DIR, "cookie.txt"), "r", encoding="utf-8-sig") as fh:
             fields = cookie_fields(fh.read())
@@ -384,13 +390,14 @@ def set_autostart(enabled):
         pass
 
 
-def _spawn(cmd):
+def _spawn(cmd, *, env=None):
     return subprocess.Popen(cmd, cwd=APP_DIR, creationflags=CREATE_NO_WINDOW,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            close_fds=True)
+                            close_fds=True, env=env)
 
 
 def _spawn_console():
+    rotate_log(CONSOLE_LOG)
     log_fh = None
     try:
         log_fh = open(CONSOLE_LOG, "a", encoding="utf-8", buffering=1)
@@ -414,7 +421,8 @@ def _spawn_console():
 
 def start_watchdog():
     if FROZEN:
-        return _spawn([sys.executable, "--watchdog"])
+        return _spawn([sys.executable, "--watchdog"],
+                      env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
     return _spawn([PYTHONW, os.path.join(APP_DIR, "bili_watchdog.py")])
 
 
@@ -447,6 +455,8 @@ def console_ready():
 
 
 def start_collection(settings):
+    if runtime.read_status(APP_DIR).get("kind") == runtime.LOGIN_REQUIRED:
+        return runtime.LOGIN_MESSAGE
     if not logged_in():
         return "请先扫码登录，再启动采集。"
     if (settings.get("collection_mode", "auto") == "manual"
@@ -457,6 +467,7 @@ def start_collection(settings):
         os.remove(DISABLED_FILE)
     except OSError:
         pass
+    runtime.request_start(APP_DIR)
     pid, age = read_heartbeat()
     if pid and age >= 120:
         try:
@@ -465,6 +476,9 @@ def start_collection(settings):
             pass
     ensure_watchdog()
     for _ in range(25):
+        status = runtime.read_status(APP_DIR)
+        if status.get("kind") == runtime.LOGIN_REQUIRED:
+            return runtime.LOGIN_MESSAGE
         pid, age = read_heartbeat()
         if pid and age < 120:
             return "采集器已启动（PID %d）" % pid
@@ -512,13 +526,7 @@ def ensure_console_service():
                 break
             time.sleep(0.25)
     if not console_ready() and not port_open():
-        detail = ""
-        try:
-            with open(CONSOLE_LOG, "r", encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()[-12:]
-            detail = "".join(lines).strip()
-        except OSError:
-            pass
+        detail = "\n".join(tail(CONSOLE_LOG, 12)).strip()
         msg = "控制台启动失败，请查看 console.log。"
         if detail:
             msg += "\n\n" + detail
@@ -537,7 +545,7 @@ def open_console():
         return False, "互动记录令牌不可用，请查看 console.log。"
     if not token:
         return False, "互动记录令牌为空，请查看 console.log。"
-    url = URL_BASE + "?token=" + urllib.parse.quote(token, safe="")
+    url = URL_BASE + "#token=" + urllib.parse.quote(token, safe="")
     browser_opened = False
     try:
         os.startfile(url)
@@ -918,7 +926,11 @@ def run_gui():
         return
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
+    import ddtracker_update as updater
     import local_security
+
+    installed_version = updater.current_version()
+    installing_update = False
 
     cookie_path = os.path.join(APP_DIR, "cookie.txt")
     if os.path.isfile(cookie_path):
@@ -1472,6 +1484,8 @@ def run_gui():
             row=2, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=6)
 
         def close_settings():
+            if installing_update:
+                return
             settings_dialog["window"] = None
             try:
                 dlg.grab_release()
@@ -1480,6 +1494,8 @@ def run_gui():
             dlg.destroy()
 
         def save_all_settings():
+            if installing_update:
+                return
             try:
                 interval = max(30, min(600, int(d_interval.get())))
                 rotate_mb = max(8, min(4096, int(d_rotate.get())))
@@ -1564,6 +1580,63 @@ def run_gui():
                 return
             close_settings()
 
+        def update_task(label, operation, finished):
+            update_button.configure(text=label, state="disabled")
+
+            def work():
+                try:
+                    result, error = operation(), None
+                except Exception as exc:
+                    result, error = None, str(exc)
+                root.after(0, lambda: complete(result, error))
+
+            def complete(result, error):
+                nonlocal installing_update
+                if not dlg.winfo_exists():
+                    return
+                update_button.configure(text="检查新版本", command=check_updates, state="normal")
+                if error is None:
+                    try:
+                        finished(result)
+                        return
+                    except Exception as exc:
+                        error = str(exc)
+                installing_update = False
+                messagebox.showerror("更新未完成", error, parent=dlg)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def install_update(release):
+            nonlocal installing_update
+            installing_update = True
+
+            def install(folder):
+                nonlocal installing_update
+                updater.launch_update(folder)
+                installing_update = False
+                exit_client()
+
+            update_task("正在下载并校验…",
+                        lambda: updater.prepare_update(release, sys.executable), install)
+
+        def show_release(release):
+            if release is None:
+                messagebox.showinfo("检查新版本", f"当前已是最新正式版 {installed_version}。", parent=dlg)
+                return
+            update_button.configure(text="下载并安装", command=lambda: install_update(release))
+            messagebox.showinfo("发现新版本",
+                                f"当前版本 {installed_version}\n可更新至 {release.tag}\n\n"
+                                "点击「下载并安装」后，客户端会校验安装包并重启。",
+                                detail=release.notes[:1200].strip(), parent=dlg)
+
+        def check_updates():
+            update_task("正在检查…", lambda: updater.check_latest(installed_version), show_release)
+
+        if installed_version:
+            update_button = neon_button(actions, "检查新版本", check_updates, accent=PURPLE)
+            update_button.pack(side="left")
+            tk.Label(actions, text=installed_version, bg=BG, fg=DIM,
+                     font=("Consolas", 10)).pack(side="left", padx=(10, 0))
         neon_button(actions, "取消", close_settings, accent=RED).pack(side="right")
         neon_button(actions, "保存配置", save_all_settings,
                     primary=True, accent=CYAN).pack(side="right", padx=(0, 10))
@@ -1857,8 +1930,10 @@ def run_gui():
 
     def on_collection_toggle():
         pid, age = read_heartbeat()
-        running = (pid and age < 120 and not os.path.isfile(DISABLED_FILE))
-        if running:
+        kind = runtime.read_status(APP_DIR).get("kind")
+        if kind == runtime.LOGIN_REQUIRED:
+            open_login_dialog()
+        elif not os.path.isfile(DISABLED_FILE) and (kind == runtime.BACKOFF or (pid and age < 120)):
             on_stop()
         else:
             on_start()
@@ -2159,14 +2234,37 @@ def run_gui():
         log_box.see("end")
         log_box.configure(state="disabled")
 
+    login_paused = False
+
     def refresh():
+        nonlocal login_paused
         pid, age, phase = read_heartbeat(with_phase=True)
         disabled = os.path.isfile(DISABLED_FILE)
-        if disabled:
+        retry = runtime.read_status(APP_DIR)
+        login_required = retry.get("kind") == runtime.LOGIN_REQUIRED
+        if login_required != login_paused and not logout_state["running"]:
+            login_paused = login_required
+            active_login = logged_in()
+            login_text = "登录状态：已登录" if active_login else "登录状态：未登录"
+            login_value.configure(text=runtime.LOGIN_MESSAGE if login_required else login_text,
+                                  fg=GREEN if active_login else AMBER,
+                                  bg="#0b211c" if active_login else "#241b0d")
+            set_auth_button_state(active_login)
+        if login_required:
+            status_value.configure(text=runtime.LOGIN_MESSAGE, fg=AMBER)
+            status_dot.itemconfigure(dot_id, fill=AMBER, outline="#5a4217")
+            collection_button.configure(text="扫码登录")
+            set_button_tone(collection_button, primary=True, accent=PURPLE)
+        elif disabled:
             status_value.configure(text="已停止（手动暂停）", fg=AMBER)
             status_dot.itemconfigure(dot_id, fill=AMBER, outline="#5a4217")
             collection_button.configure(text="▶  启动采集")
             set_button_tone(collection_button, primary=True, accent=CYAN)
+        elif retry.get("kind") == runtime.BACKOFF:
+            status_value.configure(text=runtime.status_message(retry), fg=AMBER)
+            status_dot.itemconfigure(dot_id, fill=AMBER, outline="#5a4217")
+            collection_button.configure(text="■  停止采集")
+            set_button_tone(collection_button, primary=True, accent=RED)
         elif pid and age < 120:
             status_text = {
                 "discovering": "正在发现关注的直播间",
@@ -2209,7 +2307,7 @@ def run_gui():
         root.withdraw()
 
     def exit_client():
-        if closing["value"]:
+        if closing["value"] or installing_update:
             return
         closing["value"] = True
         tray.stop()
@@ -2298,11 +2396,17 @@ def run_gui():
         show_window()
         root.after(500, open_settings_dialog)
     refresh()
+    if FROZEN and len(sys.argv) == 3 and sys.argv[1] == "--update-ready":
+        root.after_idle(lambda: updater.signal_ready(sys.argv[2]))
     root.mainloop()
 
 
 def main():
     args = sys.argv[1:]
+    if FROZEN and len(args) == 2 and args[0] == "--apply-update":
+        import ddtracker_update
+        ddtracker_update.run_helper(args[1])
+        return
     if args and args[0] == "--watchdog":
         import bili_watchdog
         bili_watchdog.main()
@@ -2311,6 +2415,7 @@ def main():
         log_fh = None
         if sys.stdout is None or sys.stderr is None:
             try:
+                rotate_log(CONSOLE_LOG)
                 log_fh = open(CONSOLE_LOG, "a", encoding="utf-8", buffering=1)
                 sys.stdout = log_fh
                 sys.stderr = log_fh

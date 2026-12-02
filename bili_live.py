@@ -43,8 +43,11 @@ import brotli
 import websockets
 
 import bili_pb
+import collector_runtime
 import local_security
 import live_report_view
+from bili_login import LoginRequiredError, cookie_fields, fetch_login_nav, valid_uid
+from runtime_log import CollectorLog
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -113,11 +116,6 @@ def configure_data_paths(value=None):
     DANMAKUS_V3_PRICE_FIX_FILE = os.path.join(
         DATA_DIR, "danmakus_v3_guard_price_fixes.jsonl")
     return EVENTS_FILE
-
-if sys.stdout is None:  # pythonw.exe 无控制台时兜底
-    sys.stdout = open(os.path.join(HERE, "collector.log"), "a", encoding="utf-8", buffering=1)
-if sys.stderr is None:  # 否则崩溃时连回溯都留不下来
-    sys.stderr = sys.stdout
 
 TZ = timezone(timedelta(hours=8))
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -198,14 +196,19 @@ def _entry_dup(ev):
     return last is not None and 0 <= stamp - last <= _ENTRY_DEDUPE_MS
 
 
-def cookie():
-    if not os.path.isfile(COOKIE_FILE):
-        print("缺少 cookie.txt，请先运行 bili_login.py --qr / --poll。")
-        sys.exit(2)
-    with open(COOKIE_FILE, "r", encoding="utf-8") as fh:
+def read_cookie():
+    with open(COOKIE_FILE, "r", encoding="utf-8-sig") as fh:
         value = fh.read().strip()
     local_security.restrict_private_file(COOKIE_FILE)
     return value
+
+
+def cookie():
+    try:
+        return read_cookie()
+    except FileNotFoundError:
+        print("缺少 cookie.txt，请先运行 bili_login.py --qr / --poll。")
+        sys.exit(2)
 
 
 def cookie_uid():
@@ -1491,8 +1494,9 @@ async def run_collect(rooms, ck, mid):
     try:
         tasks = [asyncio.create_task(
             watch_dynamic(rooms, ck, mid, out, stop,
-                          _limit["interval"], _limit["cap"]))]
-        tasks.append(asyncio.create_task(heartbeat(stop)))
+                          _limit["interval"], _limit["cap"])),
+                 asyncio.create_task(heartbeat(stop)),
+                 asyncio.create_task(check_collection_login(ck))]
         try:
             seconds = _limit["seconds"]
             if seconds:
@@ -1504,11 +1508,24 @@ async def run_collect(rooms, ck, mid):
                 await asyncio.gather(*tasks)
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
-        stop["done"] = True
-        for t in tasks:
-            t.cancel()
+        finally:
+            stop["done"] = True
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
     finally:
         out.close()
+
+
+async def check_collection_login(cookie_text):
+    while True:
+        try:
+            await asyncio.to_thread(fetch_login_nav, cookie_text)
+        except LoginRequiredError:
+            raise
+        except RuntimeError:
+            pass  # 网络错误和未预期的账号响应不影响现有采集连接。
+        await asyncio.sleep(600)
 
 
 def _health_problem():
@@ -1552,6 +1569,11 @@ def cmd_collect():
     if not acquire_collector_lock():
         print("已有采集器正在运行，本进程退出，避免重复写入数据。")
         return 0
+    if sys.stdout is None or os.environ.get("DDTRACKER_COLLECTOR_LOG") == "1":
+        sys.stdout = CollectorLog(os.path.join(HERE, "collector.log"))
+        sys.stderr = sys.stdout
+    elif sys.stderr is None:
+        sys.stderr = sys.stdout
     argv = sys.argv[1:]
     if "--seconds" in argv:
         _limit["seconds"] = int(argv[argv.index("--seconds") + 1])
@@ -1571,8 +1593,15 @@ def cmd_collect():
         _limit["rotate_mb"] = int(argv[argv.index("--rotate-mb") + 1])
     if "--keep" in argv:
         _limit["keep"] = int(argv[argv.index("--keep") + 1])
-    ck = cookie()
-    mid = my_mid()
+    try:
+        ck = read_cookie()
+    except FileNotFoundError:
+        ck = ""
+    fields = cookie_fields(ck)
+    if not fields.get("SESSDATA") or not valid_uid(fields.get("DedeUserID")):
+        print(collector_runtime.LOGIN_MESSAGE)
+        return collector_runtime.EXIT_LOGIN_REQUIRED
+    mid = int(fields["DedeUserID"])
     all_rooms = []
     if os.path.isfile(ROOMS_FILE):
         with open(ROOMS_FILE, encoding="utf-8") as fh:
@@ -1597,6 +1626,9 @@ def cmd_collect():
         asyncio.run(run_collect(rooms, ck, mid))
     except KeyboardInterrupt:
         pass
+    except LoginRequiredError:
+        print(collector_runtime.LOGIN_MESSAGE)
+        return collector_runtime.EXIT_LOGIN_REQUIRED
     print("已停止，数据在 %s" % EVENTS_FILE)
     return 0
 
@@ -1699,16 +1731,22 @@ class Sink:
             pass
 
 
-def load_events():
-    events = []
-    import glob
+def event_files():
     base = EVENTS_FILE[:-6] if EVENTS_FILE.endswith(".jsonl") else EVENTS_FILE
-    paths = [HISTORY_FILE, DANMAKUS_V3_FILE, DANMAKUS_V3_PRICE_FIX_FILE]
-    paths += sorted(glob.glob("%s.jsonl" % base)) + sorted(glob.glob("%s.*.jsonl" % base))
-    for path in paths:
+    return [HISTORY_FILE, DANMAKUS_V3_FILE, DANMAKUS_V3_PRICE_FIX_FILE, base + ".jsonl",
+            *sorted(glob.glob(glob.escape(base) + ".*.jsonl"))]
+
+
+def load_events(paths=None):
+    events = []
+    for path in event_files() if paths is None else paths:
         if not os.path.isfile(path):
             continue
-        with open(path, "r", encoding="utf-8") as fh:
+        try:
+            fh = open(path, "r", encoding="utf-8")
+        except FileNotFoundError:
+            continue  # 采集器可能刚完成归档。
+        with fh:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -1939,6 +1977,10 @@ def cmd_report():
 
 def main():
     argv = sys.argv[1:]
+    if sys.stdout is None and argv[:1] != ["collect"]:
+        sys.stdout = open(os.path.join(HERE, "collector.log"), "a", encoding="utf-8", buffering=1)
+        if sys.stderr is None:
+            sys.stderr = sys.stdout
     if not argv:
         print(__doc__)
         return 2
